@@ -5,12 +5,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fixtureRoundTrip } from "./worker.ts";
-import { importMeeting, recognitionRuntime, refineMeeting, saveCapturedMeeting, setRecognitionModel, transcribe } from "./import-meeting.ts";
+import { finishedCaptureSegments, importMeeting, recognitionRuntime, recoverCapturedMeeting, refineMeeting, setRecognitionModel } from "./import-meeting.ts";
 import { downloadMultilingualModel, readModelSetting, requireLocalSpeechModel, writeModelSetting } from "./model-settings.ts";
-import { captureKeepsRecording, captureSpool, inspectCaptureStorage, recoverCapture, validateCaptureDirectory } from "./capture-spool.ts";
+import { captureSpool, inspectCaptureStorage, readCaptureTranscript, validateCaptureDirectory } from "./capture-spool.ts";
 import { checkRecovery } from "./check-recovery.ts";
 import { moonshineModelPath, requireMoonshineModel, startRecognition } from "./live-recognition.ts";
-import { archiveMeeting, createMeeting, flagTranscript, openMeeting, renameMeeting, resolveFilingSuggestion, saveMeetingContexts, saveTranscriptRevision } from "./vault.ts";
+import { archiveMeeting, createMeeting, flagTranscript, openMeeting, parseMeetingContexts, renameMeeting, resolveFilingSuggestion, saveMeetingContexts, saveTranscriptRevision } from "./vault.ts";
 import { enhanceMeetingOutline, listEnhancements, lmStudioEndpoint } from "./enhance.ts";
 import { askMeeting, askVault } from "./meeting-qa.ts";
 import { parseCalendar } from "./calendar.ts";
@@ -303,6 +303,9 @@ if (process.argv.includes("--check-recovery")) {
   let browsed: typeof searched;
   let spool: Awaited<ReturnType<typeof captureSpool>> | undefined;
   let recognition: Awaited<ReturnType<typeof startRecognition>> | undefined;
+  // The capture whose live transcript is being saved. It stays set while a recording
+  // is finishing, after `spool` is cleared, so the last lines still reach disk.
+  let transcribing: typeof spool;
   let captureLanguage = "en";
   const finishAfterResume = () => {
     if (spool && !window.isDestroyed()) window.webContents.send("capture:resume-from-sleep");
@@ -322,6 +325,7 @@ if (process.argv.includes("--check-recovery")) {
       captureLanguage = speechLanguage(language);
       let firstSystemPreview = true;
       recognition = await startRecognition(root, (segment) => {
+        void transcribing?.transcribe(segment);
         if (!window.isDestroyed()) window.webContents.send("capture:segment", segment);
       }, captureLanguage, (source, text) => {
         if (checkCaptureLoopback && firstSystemPreview && source === "system" && text.trim()) {
@@ -333,6 +337,7 @@ if (process.argv.includes("--check-recovery")) {
       try {
         spool = await captureSpool(spoolRoot, { meeting: meetingMiB * 1024 ** 2, total: totalMiB * 1024 ** 2 },
           keepRecording === true);
+        transcribing = spool;
       } catch (error) {
         await recognition.cancel();
         recognition = undefined;
@@ -356,6 +361,7 @@ if (process.argv.includes("--check-recovery")) {
         console.error("Live transcription interrupted", error);
         await recognition.cancel();
         recognition = undefined;
+        await spool.interrupted();
       }
     }
     if (checkCaptureSleep && offset >= 16000 && offset - frames[0].length < 16000) {
@@ -373,7 +379,9 @@ if (process.argv.includes("--check-recovery")) {
     active = true;
     let cleanup = false;
     try {
-      if (complete !== true) {
+      // "interrupted" is a recording that stopped on its own. It is saved like a
+      // finished one, with whatever was captured, unless it holds no audio at all.
+      if (complete !== true && (complete !== "interrupted" || current.empty)) {
         await recognizer?.cancel();
         await current.release();
         return null;
@@ -383,25 +391,29 @@ if (process.argv.includes("--check-recovery")) {
         console.error("Live transcription could not finish", error);
         return undefined;
       });
-      const segments = liveSegments ?? [];
-      if (!liveSegments) {
-        for (const track of tracks) segments.push(...await transcribe(root, track.path, track.source, captureLanguage));
-        segments.sort((left, right) => left.startMs - right.startMs);
-      }
+      await current.transcriptSaved();
+      const { segments, partialTranscript } = await finishedCaptureSegments(root, current.directory, tracks,
+        captureLanguage, liveSegments);
       if (typeof title !== "string" || title.length > 200 ||
           typeof notes !== "string" || notes.length > 1000000) throw new Error("Invalid meeting details");
       const vault = await chooseVault();
       if (!vault) return null;
+      // An incomplete transcript keeps its audio, so the meeting can be refined later.
       const bundle = await createMeeting(vault, title.trim() || "Untitled meeting", notes, segments,
-        keepRecording === true ? tracks : [], participantNames(participants), review === true,
+        keepRecording === true || partialTranscript ? tracks : [], participantNames(participants), review === true,
         linkedEvent(calendarId, calendarStart), filing);
-      const meeting = { bundle, ...await openMeeting(vault, bundle) };
+      const meeting = { bundle, partialTranscript, ...await openMeeting(vault, bundle) };
       if (checkCapture) {
         if (meeting.metadata.calendarEvent?.id !== "capture-fixture") throw new Error("Calendar link was not saved");
         if (!meeting.metadata.contexts.some((context) => context.name === "Capture fixture")) {
           throw new Error("Recording filing context was not saved");
         }
         if (!meeting.flagged) throw new Error("Recording review flag was not saved");
+        const savedLines = (await readCaptureTranscript(current.directory)).segments.length;
+        if (liveSegments && savedLines !== liveSegments.length) {
+          throw new Error(`Capture folder held ${savedLines} of ${liveSegments.length} live transcript lines`);
+        }
+        if (liveSegments) console.log(`Capture folder held all ${savedLines} live transcript lines.`);
         if ((checkCaptureSpeech || sustainedSeconds > 0) && !checkCaptureWorker && !liveSegments) {
           throw new Error("Live transcription did not finish");
         }
@@ -459,6 +471,7 @@ if (process.argv.includes("--check-recovery")) {
           });
         }
       } finally {
+        if (transcribing === current) transcribing = undefined;
         active = false;
       }
     }
@@ -469,19 +482,34 @@ if (process.argv.includes("--check-recovery")) {
         typeof notes !== "string" || notes.length > 1000000) throw new Error("Invalid meeting details");
     const recoveryLanguage = speechLanguage(language);
     const recoveryParticipants = participantNames(participants);
+    // Reject bad meeting details now, not after minutes of transcription.
+    parseMeetingContexts(filing);
+    const progress = (text: string) => {
+      if (!window.isDestroyed()) window.webContents.send("capture:progress", text);
+    };
     active = true;
     try {
-      await requireLocalSpeechModel(recognitionRuntime(root).model);
+      // Recovery needs Whisper only for a recording with no saved live transcript.
+      const modelError = await requireLocalSpeechModel(recognitionRuntime(root).model).then(() => undefined, (error) => error);
+      if (modelError) {
+        let transcripts = false;
+        for (const entry of await readdir(spoolRoot, { withFileTypes: true }).catch(() => [])) {
+          if (entry.isDirectory() && (await readCaptureTranscript(join(spoolRoot, entry.name))).segments.length) transcripts = true;
+        }
+        if (!transcripts) throw modelError;
+      }
       const capture = await dialog.showOpenDialog(window, {
         title: "Choose an interrupted recording", defaultPath: spoolRoot, properties: ["openDirectory"],
       });
       if (capture.canceled) return null;
       const directory = await validateCaptureDirectory(spoolRoot, capture.filePaths[0]);
+      if (modelError && !(await readCaptureTranscript(directory)).segments.length) throw modelError;
       const vault = await chooseVault();
       if (!vault) return null;
-      const tracks = await recoverCapture(spoolRoot, directory);
-      const meeting = await saveCapturedMeeting(root, vault, tracks, title, notes, recoveryLanguage,
-        await captureKeepsRecording(directory), recoveryParticipants, linkedEvent(calendarId, calendarStart), filing);
+      const meeting = await recoverCapturedMeeting(root, vault, spoolRoot, directory, {
+        title, notes, language: recoveryLanguage, participants: recoveryParticipants,
+        calendarEvent: linkedEvent(calendarId, calendarStart), filing,
+      }, progress);
       try {
         const completedCapture = await validateCaptureDirectory(spoolRoot, directory);
         await rm(completedCapture, { recursive: true, force: true });
@@ -1402,7 +1430,7 @@ if (process.argv.includes("--check-recovery")) {
     if (!Number.isInteger(sustainedSeconds) || sustainedSeconds < 0 || sustainedSeconds > 3600) {
       throw new Error("Capture check duration must be an integer from 0 to 3600 seconds");
     }
-    if (!checkCaptureQuota && !checkCaptureDrain && !checkCaptureBacklog) fixtureVault = await mkdtemp(join(spoolRoot, "vault-"));
+    fixtureVault = await mkdtemp(join(spoolRoot, "vault-"));
     window.setSize(640, 520);
     const page = window.webContents;
     const fixtureAudio = process.env.STILLWATER_CHECK_AUDIO ?? join(root, ".probe/jfk.flac");
@@ -1629,8 +1657,8 @@ if (process.argv.includes("--check-recovery")) {
             if (!(Number(warning.textContent.match(/[0-9]+/)?.[0]) > initial)) {
               throw new Error("Backlog warning did not track the growing queue");
             }
-            await waitFor(/processing fell behind.*Recover recording/, 500);
-            return "Backlog warning and recovery instructions appeared.";
+            await waitFor(/processing fell behind.*Recording saved/, 500);
+            return "Backlog warning appeared and the recording was saved.";
           }
           if (${checkCaptureWorker}) await waitFor(/will transcribe the audio after you finish/);
           if (${checkCaptureQuota}) {
@@ -1638,19 +1666,19 @@ if (process.argv.includes("--check-recovery")) {
               await new Promise((resolve) => setTimeout(resolve, 50));
             }
             if (document.querySelector("#capture-quota").hidden) throw new Error("Missing audio quota warning");
-            await waitFor(/temporary audio limit.*Recover recording/, 200);
-            return "Recording displayed the quota warning and recovery message.";
+            await waitFor(/temporary audio limit.*Recording saved/, 200);
+            return "Recording displayed the quota warning and was saved.";
           }
           if (${checkCaptureExit}) return "Recording ready for tray exit.";
           if (${checkCaptureDrain}) {
             if (${checkCaptureGap}) {
-              await waitFor(/out of sequence.*Recover recording/);
-              return "Recording displayed recovery instructions after a skipped frame.";
+              await waitFor(/out of sequence.*Recording saved/);
+              return "Recording was saved after a skipped frame.";
             }
             captureNode.port.close();
             document.querySelector("#capture-stop").click();
-            await waitFor(/final audio frame.*Recover recording/);
-            return "Recording displayed recovery instructions after a missing final frame.";
+            await waitFor(/final audio frame.*Recording saved/);
+            return "Recording was saved after a missing final frame.";
           }
           const target = afterResume + ${Math.max(sustainedSeconds, checkCaptureWorker || checkCaptureSpeech ? 13 : 0)} * 16000;
           let accepted = afterResume;
@@ -1841,16 +1869,14 @@ if (process.argv.includes("--check-recovery")) {
         for (let attempt = 0; attempt < 100 && (spool || active); attempt++) {
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
-        const minimumTrackBytes = checkCaptureQuota ? 500_000 : 2;
-        if (spool || active || await inspectCaptureStorage(spoolRoot) < 2 * minimumTrackBytes) {
-          throw new Error("Interrupted capture did not release and preserve audio");
+        // An interrupted recording is saved to the vault, and its temporary audio removed.
+        if (spool || active || await inspectCaptureStorage(spoolRoot) !== 0) {
+          throw new Error("Interrupted capture did not release its temporary audio");
         }
-        const [directory] = await readdir(spoolRoot);
-        const tracks = await recoverCapture(spoolRoot, join(spoolRoot, directory));
-        const audioBytes = await Promise.all(tracks.map(async ({ path }) => (await readFile(path)).readUInt32LE(40)));
-        if (audioBytes.length !== 2 || audioBytes[0] !== audioBytes[1] || audioBytes[0] < minimumTrackBytes) {
-          throw new Error("Recovered tracks did not contain aligned audio");
-        }
+        const year = join(fixtureVault, "meetings", String(new Date().getUTCFullYear()));
+        const [bundle, ...others] = await readdir(year);
+        if (!bundle || others.length) throw new Error("Interrupted capture did not save exactly one meeting");
+        await readFile(join(year, bundle, "transcript.jsonl"));
       }
       if (checkCaptureExit) {
         const exit = tray?.menu.getMenuItemById("exit");

@@ -196,7 +196,7 @@ export async function archiveMeeting(vault: string, bundle: string, archived: bo
   return target;
 }
 
-function parseMeetingContexts(value: unknown) {
+export function parseMeetingContexts(value: unknown) {
   if (typeof value !== "string" || value.length > 2000) throw new Error("Enter valid meeting contexts");
   const contexts = [];
   const seen = new Set<string>();

@@ -196,6 +196,12 @@ async function refreshMicrophones() {
   if ([...microphone.options].some((option) => option.value === selected)) microphone.value = selected;
 }
 
+function savedOutcome(result) {
+  return result.partialTranscript
+    ? "Recording saved. Live transcription stopped early, so the transcript is incomplete. The audio was kept with the meeting: choose a Whisper model in Settings, then use Refine from saved audio."
+    : "Recording saved.";
+}
+
 function finishCapture(message) {
   clearPreview();
   captureBacklog.hidden = true;
@@ -209,8 +215,27 @@ function finishCapture(message) {
   generation++;
   if (spoolOpen) {
     spoolOpen = false;
-    captureRelease = pending.then(() => window.stillwater.endCapture(false)).catch((error) => {
-      console.error("Could not release interrupted audio", error);
+    // The recording stopped without Finish recording. Save it anyway, with the
+    // notes as they are now, so what was captured is never left behind.
+    const fields = new FormData(form);
+    const { calendarId, calendarStart } = form.dataset;
+    const review = liveReview.textContent.trim() === "Flagged for review";
+    const report = (outcome) => {
+      const text = `${message} ${outcome}`.trim();
+      captureStatus.textContent = text;
+      document.querySelector('main > [role="status"]').textContent = text;
+    };
+    captureRelease = pending.then(() => window.stillwater.endCapture("interrupted", fields.get("title"), fields.get("notes"),
+      keepCaptureAudio.checked, fields.get("participants"), review, calendarId, calendarStart, fields.get("filing"),
+      draftModel.value, draftProvider.value)).then(async (result) => {
+      if (!result) return;
+      clearSavedDraft(fields, calendarId, calendarStart);
+      if (workspaceView === "editor") await openSavedMeeting(result.meetingLink);
+      report(savedOutcome(result));
+      void findMeetings("", false, false);
+    }).catch((error) => {
+      console.error("Could not save the interrupted recording", error);
+      report(error.message.replace(/^Error invoking remote method 'capture:end': Error: /, ""));
     });
   }
   for (const stream of streams) for (const track of stream.getTracks()) track.stop();
@@ -298,7 +323,7 @@ startCapture.addEventListener("click", async () => {
         const { gap, repairedSamples } = data.clockGap;
         await pending;
         if (attempt === generation) {
-          finishCapture(`Audio capture clock skipped a frame (${gap} samples, ${repairedSamples} previously filled). Open Home and choose Recover recording.`);
+          finishCapture(`Audio capture clock skipped a frame (${gap} samples, ${repairedSamples} previously filled).`);
         }
         return;
       }
@@ -333,7 +358,7 @@ startCapture.addEventListener("click", async () => {
           }
           if (result) captureStatus.dataset.savedSamples = String(nextOffset ?? 0);
           const outcome = result
-            ? "Recording saved."
+            ? savedOutcome(result)
             : "Recording kept temporarily. Use Recover recording to save it.";
           const message = captureInterruption ? `${captureInterruption} ${outcome}` : outcome;
           finishCapture(message);
@@ -357,7 +382,7 @@ startCapture.addEventListener("click", async () => {
       nextOffset = offsetSamples + frames[0].length;
       showElapsed(nextOffset);
       if (backlog >= 128) {
-        finishCapture("Audio processing fell behind. Open Home and choose Recover recording to save the captured audio.");
+        finishCapture("Audio processing fell behind, so the recording stopped.");
         return;
       }
       backlog++;
@@ -370,14 +395,14 @@ startCapture.addEventListener("click", async () => {
         if (nearQuota) captureQuota.hidden = false;
         if (liveInterrupted && !pauseCapture.disabled && !paused) {
           liveFailed = true;
-          captureStatus.textContent = "Recording continues. Stillwater will transcribe the audio after you finish.";
+          captureStatus.textContent = "Live transcription stopped, but recording continues. The transcript so far is saved; if there is none, Stillwater will transcribe the audio after you finish.";
         }
       }).catch((error) => {
         if (attempt !== generation) return;
         const message = error.message.includes("Capture storage limit reached")
-          ? "Recording stopped at the temporary audio limit. Open Home and choose Recover recording to save the captured audio."
+          ? "Recording stopped at the temporary audio limit."
           : error.message.includes("Invalid capture frame")
-            ? "Recording stopped after an audio frame arrived out of sequence. Open Home and choose Recover recording to save the captured audio."
+            ? "Recording stopped after an audio frame arrived out of sequence."
             : error.message;
         finishCapture(message);
       }).finally(() => {
@@ -445,7 +470,7 @@ stopCapture.addEventListener("click", async () => {
   stopCapture.disabled = pauseCapture.disabled = true;
   stopDeadline = setTimeout(() => {
     const interruption = captureInterruption ? `${captureInterruption} ` : "";
-    finishCapture(interruption + "Recording stopped before the final audio frame arrived. Open Home and choose Recover recording.");
+    finishCapture(interruption + "Recording stopped before the final audio frame arrived.");
   }, 2000);
   captureNode.port.postMessage("stop");
   try {

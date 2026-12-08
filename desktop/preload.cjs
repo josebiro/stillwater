@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld("stillwater", {
   appendCapture: (offset, frames) => ipcRenderer.invoke("capture:frame", offset, frames),
   onCaptureSegment: (callback) => ipcRenderer.on("capture:segment", (_event, segment) => callback(segment)),
   onCapturePreview: (callback) => ipcRenderer.on("capture:preview", (_event, source, text) => callback(source, text)),
+  onCaptureProgress: (callback) => ipcRenderer.on("capture:progress", (_event, text) => callback(text)),
   onCaptureResumeFromSleep: (callback) => ipcRenderer.on("capture:resume-from-sleep", () => callback()),
   endCapture: (complete, title, notes, keepRecording, participants, review, calendarId, calendarStart, filing, model, provider) =>
     ipcRenderer.invoke("capture:end", complete, title, notes, keepRecording, participants, review, calendarId, calendarStart, filing, model, provider),

@@ -1,12 +1,41 @@
-import { lstat, mkdir, mkdtemp, open, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import type { Segment } from "./vault.ts";
 
 const channels = ["microphone", "system"] as const;
 const headerSize = 44;
 const limit = 2 * 1024 ** 3;
 const totalLimit = 10 * 1024 ** 3;
 const expiry = 24 * 60 * 60 * 1000;
+// The live transcript is small, so it outlives the audio it was made from.
+const transcriptExpiry = 30 * expiry;
+const transcriptName = "transcript.jsonl";
+const interruptedName = "live-interrupted";
 const captureName = /^capture-[a-zA-Z0-9]{6}$/;
+
+// Reads the live transcript saved beside a capture. `complete` is false when live
+// recognition stopped before the recording did, so later audio has no text.
+export async function readCaptureTranscript(directory: string) {
+  const text = await readFile(join(directory, transcriptName), "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return "";
+  });
+  const segments: Segment[] = [];
+  for (const line of text.split("\n")) {
+    let segment;
+    // A crash can leave the last line half written; every earlier line is whole.
+    try { segment = JSON.parse(line); } catch { continue; }
+    if (typeof segment?.id === "string" && (segment.source === "microphone" || segment.source === "system") &&
+        Number.isFinite(segment.startMs) && Number.isFinite(segment.endMs) &&
+        typeof segment.text === "string" && segment.text.trim()) segments.push(segment);
+  }
+  segments.sort((left, right) => left.startMs - right.startMs);
+  const interrupted = await lstat(join(directory, interruptedName)).then(() => true, (error) => {
+    if (error.code !== "ENOENT") throw error;
+    return false;
+  });
+  return { segments, complete: !interrupted };
+}
 
 export async function captureKeepsRecording(directory: string) {
   try {
@@ -35,7 +64,12 @@ export async function inspectCaptureStorage(parent: string, now = Date.now()) {
     const activity = Math.max((await lstat(directory)).mtimeMs, ...stats.map((stat) => stat?.mtimeMs ?? 0));
     if (now - activity >= expiry && !await captureKeepsRecording(directory)) {
       try {
-        await rm(directory, { recursive: true, force: true });
+        const transcript = await lstat(join(directory, transcriptName)).catch(() => undefined);
+        if (transcript?.isFile() && transcript.size && now - transcript.mtimeMs < transcriptExpiry) {
+          for (const channel of channels) await rm(join(directory, channel + ".wav"), { force: true });
+        } else {
+          await rm(directory, { recursive: true, force: true });
+        }
         continue;
       } catch (error) {
         if (!["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -150,8 +184,20 @@ export async function captureSpool(parent: string, quotas = { meeting: limit, to
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
+  let transcript = Promise.resolve();
+  const record = (name: string, text: string) => {
+    transcript = transcript.then(() => appendFile(join(directory, name), text, { flush: true }))
+      .catch((error) => console.error("Could not save the live transcript", error));
+    return transcript;
+  };
   return {
     directory,
+    // Saves one finished transcript line to disk, so it survives a recording that never finishes.
+    transcribe: (segment: Segment) => record(transcriptName, JSON.stringify(segment) + "\n"),
+    // Marks that live recognition stopped early and the saved transcript ends before the audio does.
+    interrupted: () => record(interruptedName, ""),
+    transcriptSaved: () => transcript,
+    get empty() { return !samples; },
     async release() {
       if (closed) return;
       try {
@@ -188,6 +234,7 @@ export async function captureSpool(parent: string, quotas = { meeting: limit, to
     },
     async discard() {
       if (!closed) await close();
+      await transcript;
       await rm(directory, { recursive: true, force: true });
     },
   };

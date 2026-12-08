@@ -1212,8 +1212,25 @@ browseContexts.addEventListener("click", async () => {
   }
 });
 
+// Recovery can run for minutes, so show the current step and how long it has taken.
+let recoveryStep = "";
+let recoveryStarted = 0;
+function showRecoveryProgress() {
+  if (!recoveryStep) return;
+  const seconds = Math.floor((Date.now() - recoveryStarted) / 1000);
+  status.textContent = `${recoveryStep} ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} elapsed.`;
+}
+window.stillwater.onCaptureProgress((text) => {
+  if (!recover.disabled) return;
+  recoveryStep = text;
+  recoveryStarted ||= Date.now();
+  showRecoveryProgress();
+});
 recover.addEventListener("click", async () => {
   recover.disabled = true;
+  recover.setAttribute("aria-busy", "true");
+  recoveryStarted = 0;
+  const ticking = setInterval(showRecoveryProgress, 1000);
   status.textContent = "Choose an interrupted recording and a vault folder.";
   try {
     await captureRelease;
@@ -1221,16 +1238,23 @@ recover.addEventListener("click", async () => {
     const { calendarId, calendarStart } = form.dataset;
     const result = await window.stillwater.recoverCapture(fields.get("title"), fields.get("notes"), fields.get("language"),
       fields.get("participants"), calendarId, calendarStart, fields.get("filing"));
+    recoveryStep = "";
     if (result) {
       transcript.textContent = result.segments.map((segment) => `${segment.source}: ${segment.text}`).join("\n");
       clearSavedDraft(fields, calendarId, calendarStart);
       await findMeetings("", false);
     }
-    status.textContent = result ? "Recording recovered and saved." : "Recovery cancelled.";
+    status.textContent = !result ? "Recovery cancelled." : result.partialTranscript
+      ? "Recording recovered. Live transcription had stopped early, so the transcript is incomplete."
+      : "Recording recovered and saved.";
     if (result?.temporaryAudioRemains) status.textContent += ". Stillwater could not remove the temporary audio.";
   } catch (error) {
+    recoveryStep = "";
     status.textContent = error.message.replace(/^Error invoking remote method 'capture:recover': Error: /, "");
   } finally {
+    clearInterval(ticking);
+    recoveryStep = "";
+    recover.removeAttribute("aria-busy");
     recover.disabled = false;
   }
 });

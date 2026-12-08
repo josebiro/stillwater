@@ -33,3 +33,5 @@ jobs:
       - run: npm run check:meeting-qa
       - run: npm run check:calendar
       - run: npm run check:hosted-settings
+      - run: npm run check:spool
+      - run: npm run check:recover-transcript
