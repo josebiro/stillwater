@@ -12,6 +12,7 @@
     "check:vault": "node desktop/check-vault.ts",
     "check:vault-ui": "electron . --check-vault-ui",
     "check:spool": "node desktop/check-spool.ts",
+    "check:recover-transcript": "node desktop/check-recover-transcript.ts",
     "check:outline": "node desktop/check-outline.ts",
     "check:hosted-settings": "electron desktop/check-hosted-settings.cjs",
     "check:meeting-qa": "node desktop/check-meeting-qa.ts",

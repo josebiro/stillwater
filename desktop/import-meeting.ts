@@ -4,8 +4,9 @@ import { existsSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join, delimiter } from "node:path";
 import { promisify } from "node:util";
-import { createMeeting, openMeeting, saveTranscriptRevision } from "./vault.ts";
+import { createMeeting, openMeeting, saveTranscriptRevision, type Segment } from "./vault.ts";
 import { requireLocalSpeechModel } from "./model-settings.ts";
+import { captureKeepsRecording, readCaptureTranscript, recoverCapture } from "./capture-spool.ts";
 
 const execute = promisify(execFile);
 let selectedModel: string | undefined;
@@ -63,6 +64,51 @@ export async function saveCapturedMeeting(root: string, vault: string,
   const bundle = await createMeeting(vault, title.trim() || "Untitled meeting", notes, segments,
     keepRecording ? tracks : [], participants, false, calendarEvent, filing);
   return { bundle, ...await openMeeting(vault, bundle) };
+}
+
+// The transcript for a recording that has just stopped. Lines from live recognition
+// are never replaced: when it did not finish, the lines it saved to the capture folder
+// are used and the transcript is marked partial. Whisper runs only when there are none.
+export async function finishedCaptureSegments(root: string, directory: string,
+  tracks: { path: string; source: "microphone" | "system" }[], language: string, liveSegments?: Segment[]) {
+  if (liveSegments) return { segments: liveSegments, partialTranscript: false };
+  const saved = (await readCaptureTranscript(directory)).segments;
+  if (saved.length) return { segments: saved, partialTranscript: true };
+  const segments = [];
+  for (const track of tracks) segments.push(...await transcribe(root, track.path, track.source, language));
+  return { segments: segments.sort((left, right) => left.startMs - right.startMs), partialTranscript: false };
+}
+
+// Saves an unfinished capture as a meeting. The live transcript saved while recording
+// is always used when there is one, and marked partial if live recognition stopped
+// before the recording did. Whisper transcribes the audio only when no lines were saved.
+export async function recoverCapturedMeeting(root: string, vault: string, spoolRoot: string, directory: string,
+  details: { title: string; notes: string; language?: string; participants?: string[];
+    calendarEvent?: { id: string; start: string }; filing?: unknown },
+  progress: (text: string) => void = () => {}) {
+  const saved = await readCaptureTranscript(directory);
+  const modelError = await requireLocalSpeechModel(recognitionRuntime(root).model).then(() => undefined, (error) => error);
+  if (modelError && !saved.segments.length) throw modelError;
+  const tracks = await recoverCapture(spoolRoot, directory).catch((error) => {
+    // The transcript matters more than the audio: save it even when the audio is gone or damaged.
+    if (!saved.segments.length) throw error;
+    return [];
+  });
+  const segments = saved.segments;
+  if (!segments.length) {
+    for (const [index, track] of tracks.entries()) {
+      progress(`Transcribing the ${track.source} audio (step ${index + 1} of ${tracks.length}). A long recording takes several minutes.`);
+      segments.push(...await transcribe(root, track.path, track.source, details.language));
+    }
+    segments.sort((left, right) => left.startMs - right.startMs);
+  }
+  progress("Saving the recovered meeting.");
+  const partialTranscript = !saved.complete;
+  // An incomplete transcript keeps its audio, so the meeting can be refined later.
+  const keepAudio = tracks.length > 0 && (partialTranscript || await captureKeepsRecording(directory));
+  const bundle = await createMeeting(vault, details.title.trim() || "Untitled meeting", details.notes, segments,
+    keepAudio ? tracks : [], details.participants, false, details.calendarEvent, details.filing ?? "");
+  return { bundle, partialTranscript, ...await openMeeting(vault, bundle) };
 }
 
 export async function refineMeeting(root: string, vault: string, bundle: string, language: string) {

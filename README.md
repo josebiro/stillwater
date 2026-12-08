@@ -45,6 +45,8 @@ npm run check:outline
 npm run check:meeting-qa
 npm run check:calendar
 npm run check:hosted-settings
+npm run check:spool
+npm run check:recover-transcript
 ```
 
 Audio benchmarks and recording checks that read external fixtures require separately supplied media. Keep local media and benchmark output under `.probe/`.

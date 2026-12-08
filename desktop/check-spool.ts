@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { appendFile, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { captureSpool, inspectCaptureStorage, recoverCapture } from "./capture-spool.ts";
+import { captureSpool, inspectCaptureStorage, readCaptureTranscript, recoverCapture } from "./capture-spool.ts";
 
 const root = await mkdtemp(join(process.cwd(), ".vault-check-"));
 try {
@@ -17,6 +17,17 @@ try {
   } finally {
     await spool.release();
   }
+  const line = (startMs: number, text: string) =>
+    ({ id: `line-${startMs}`, source: "system" as const, startMs, endMs: startMs + 500, text });
+  assert.deepEqual(await readCaptureTranscript(spool.directory), { segments: [], complete: true });
+  void spool.transcribe(line(900, "second"));
+  await spool.transcribe(line(100, "first"));
+  await appendFile(join(spool.directory, "transcript.jsonl"), '{"id":"torn","source":"system","startMs":2000,"te');
+  let saved = await readCaptureTranscript(spool.directory);
+  assert.deepEqual(saved.segments.map((segment) => segment.text), ["first", "second"]);
+  assert.equal(saved.complete, true);
+  await spool.interrupted();
+  assert.equal((await readCaptureTranscript(spool.directory)).complete, false);
   for (const source of ["microphone", "system"]) {
     const wav = await readFile(join(spool.directory, source + ".wav"));
     assert.equal(wav.readUInt32LE(40), 9 * frame.byteLength);
@@ -50,6 +61,10 @@ try {
   assert.deepEqual(await readFile(survivingTrack), microphoneAudio);
   assert.equal(await inspectCaptureStorage(root, Date.now() + 25 * 3600 * 1000), 0);
   await assert.rejects(readFile(join(spool.directory, "microphone.wav")), { code: "ENOENT" });
+  // Expired audio is removed, but the live transcript made from it stays recoverable for 30 days.
+  assert.equal((await readCaptureTranscript(spool.directory)).segments.length, 2);
+  await inspectCaptureStorage(root, Date.now() + 31 * 24 * 3600 * 1000);
+  await assert.rejects(readFile(join(spool.directory, "transcript.jsonl")), { code: "ENOENT" });
   const kept = await captureSpool(root, undefined, true);
   await kept.append(0, [frame, frame]);
   await kept.release();
@@ -79,7 +94,7 @@ try {
   for (const { path } of recovered) {
     assert.equal((await readFile(path)).length, 44 + 8 * frame.byteLength);
   }
-  console.log("Interrupted audio checkpoint, byte accounting, and expiry passed.");
+  console.log("Interrupted audio checkpoint, saved live transcript, byte accounting, and expiry passed.");
 } finally {
   await rm(root, { recursive: true, force: true });
 }
