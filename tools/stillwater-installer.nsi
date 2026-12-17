@@ -7,11 +7,38 @@ RequestExecutionLevel user
 SetCompressor zlib
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Var Updating
+Var RestartAfterUpdate
+Function .onInit
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/SWUPDATE" $R1
+  IfErrors done
+  StrCpy $Updating 1
+  ReadRegStr $INSTDIR HKCU "Software\Stillwater" "InstallDirectory"
+  IfFileExists "$INSTDIR\Uninstall.exe" installed
+  MessageBox MB_ICONSTOP "Could not find the installed copy of Stillwater. Run Setup manually to repair it."
+  Abort
+installed:
+  ClearErrors
+  ${GetOptions} $R0 "/SWRESTART" $R1
+  IfErrors done
+  StrCpy $RestartAfterUpdate 1
+done:
+FunctionEnd
+
+Function .onInstFailed
+  StrCmp $Updating 1 0 done
+  MessageBox MB_ICONSTOP "Stillwater could not finish updating. Close Stillwater and run Setup again from $EXEDIR."
+done:
+FunctionEnd
 
 Section "Stillwater"
   SetShellVarContext current
@@ -60,6 +87,9 @@ cuda_extracted:
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Stillwater" "DisplayIcon" "$INSTDIR\Stillwater.exe"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Stillwater" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Stillwater" "NoRepair" 1
+  StrCmp $RestartAfterUpdate 1 0 done
+  Exec '"$INSTDIR\Stillwater.exe"'
+done:
 SectionEnd
 
 Section "Uninstall"

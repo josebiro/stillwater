@@ -969,7 +969,11 @@ if (process.argv.includes("--check-recovery")) {
     await new Promise(() => undefined);
   }
   const tray = (!checkCapture || checkCaptureExit) && !checkVaultUI && process.platform === "win32"
-    ? installTray(window, async () => {
+    ? installTray(window, async (updateOnly) => {
+        if (updateOnly) {
+          const idle = await window.webContents.executeJavaScript('!document.querySelector("#capture-start").disabled');
+          return idle && !active && !spool;
+        }
         // A finish already in progress owns the spool until the vault write completes.
         for (let i = 0; active && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 100));
         if (active || !spool) return !active;
@@ -991,7 +995,7 @@ if (process.argv.includes("--check-recovery")) {
         const ready = stopped && !active && !spool;
         if (ready && checkCaptureExit) await rm(spoolRoot, { recursive: true, force: true });
         return ready;
-      }) : undefined;
+      }, normalLaunch && !screenshotPath) : undefined;
   if (checkTray) {
     if (!tray || tray.tray.isDestroyed()) throw new Error("Windows tray unavailable");
     const restartResult = trayRestartResult;

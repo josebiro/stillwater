@@ -7,6 +7,7 @@
   "scripts": {
     "start": "electron .",
     "build": "node desktop/check-build.mjs",
+    "check:updates": "node desktop/check-updates.ts",
     "check:worker": "node desktop/check.ts",
     "check:live-worker": "node desktop/check-live-worker.ts",
     "check:vault": "node desktop/check-vault.ts",

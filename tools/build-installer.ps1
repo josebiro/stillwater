@@ -34,11 +34,8 @@ if ($LASTEXITCODE -ne 0) { throw "CUDA archive creation failed with exit code $L
 try {
     & $compilerPath '/V2' "/DPAYLOAD=$payloadPath" "/DOUTPUT=$output" "/DREMOVE_LIST=$removeList" "/DAPP_VERSION=$version" (Join-Path $PSScriptRoot 'stillwater-installer.nsi')
     if ($LASTEXITCODE -ne 0) { throw "NSIS failed with exit code $LASTEXITCODE." }
-    $manifest = Join-Path $OutputDirectory 'Stillwater-Release.json'
-    @{ version = $version } | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
     Write-Output $output
     Write-Output $cudaArchive
-    Write-Output $manifest
 } finally {
     Remove-Item -LiteralPath $removeList -Force
 }
