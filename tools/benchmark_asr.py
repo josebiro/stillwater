@@ -33,25 +33,34 @@ def main():
     parser.add_argument("--language", default="en")
     parser.add_argument("--beam-size", type=int, choices=range(1, 11), default=1)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--timeout", type=int, default=1800,
+                        help="Maximum seconds per model (default: %(default)s)")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     reference_bytes = args.reference.read_bytes()
     reference = reference_bytes.decode("utf-8")
     reference_sha256 = hashlib.sha256(reference_bytes).hexdigest()
     word_errors(reference, "")
     results = []
     for model in args.models:
-        process = subprocess.run(
-            [sys.executable, str(Path(__file__).with_name("cuda_probe.py")),
-             str(args.audio), str(model), "--language", args.language, "--beam-size", str(args.beam_size)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-        )
         try:
-            result = json.loads(process.stdout)
-        except json.JSONDecodeError:
-            result = {"ok": False, "error": process.stderr.strip() or "No probe result"}
+            process = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("cuda_probe.py")),
+                 str(args.audio), str(model), "--language", args.language, "--beam-size", str(args.beam_size)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                timeout=args.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            result = {"ok": False, "error": f"Probe timed out after {args.timeout} seconds", "exit_code": None}
+        else:
+            try:
+                result = json.loads(process.stdout)
+            except json.JSONDecodeError:
+                result = {"ok": False, "error": process.stderr.strip() or "No probe result"}
+            result["exit_code"] = process.returncode
         result["model"] = str(model)
         result["reference_sha256"] = reference_sha256
-        result["exit_code"] = process.returncode
         if result["ok"]:
             transcript = " ".join(segment["text"] for segment in result["segments"])
             errors, count = word_errors(reference, transcript)
