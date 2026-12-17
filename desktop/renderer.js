@@ -90,6 +90,8 @@ function showWorkspace(view, message = "") {
   const changed = workspaceView !== view;
   if (changed) status.textContent = message;
   workspaceView = view;
+  updateResume();
+  if (view !== "home") resumeNote.hidden = true;
   const editor = view === "editor";
   form.hidden = !editor;
   recordingBar.hidden = !editor && document.querySelector("#capture-start").disabled === false;
@@ -118,11 +120,54 @@ homeButton.addEventListener("click", async () => {
   }
   showWorkspace("home", message);
 });
-function startNewNote() {
-  showWorkspace("editor");
-  const start = document.querySelector("#capture-start");
-  if (!start.disabled) start.click();
+const resumeNote = document.querySelector("#resume-note");
+const parkedKey = "stillwater-parked-notes-v1";
+const draftFields = ["title", "notes", "participants", "filing"];
+function hasDraft() {
+  return draftFields.some(name => form.elements[name].value) || Boolean(form.dataset.calendarId);
 }
+function updateResume() {
+  resumeNote.hidden = document.querySelector("#capture-start").disabled ||
+    (!hasDraft() && !localStorage.getItem(parkedKey));
+}
+function switchDraft(resume) {
+  try {
+    const parked = JSON.parse(localStorage.getItem(parkedKey) || "[]");
+    const next = resume ? parked.pop() : null;
+    if (hasDraft()) {
+      rememberDraft();
+      parked.push(JSON.parse(localStorage.getItem(draftKey)));
+    }
+    if (parked.length) localStorage.setItem(parkedKey, JSON.stringify(parked));
+    else localStorage.removeItem(parkedKey);
+    for (const name of draftFields) form.elements[name].value = next?.[name] ?? "";
+    for (const key of ["calendarId", "calendarStart"]) {
+      if (next?.[key]) form.dataset[key] = next[key];
+      else delete form.dataset[key];
+    }
+    rememberDraft();
+    return true;
+  } catch (error) {
+    status.textContent = "Could not switch drafts. " + error.message;
+    return false;
+  }
+}
+function startNewNote() {
+  if (startCapture.disabled) return showWorkspace("editor");
+  if (!switchDraft(false)) return;
+  for (const details of form.querySelectorAll("details")) details.open = false;
+  resetRecordingView();
+  showWorkspace("editor");
+  startCapture.click();
+}
+resumeNote.addEventListener("click", () => {
+  if (!startCapture.disabled) {
+    if (!hasDraft() && !switchDraft(true)) return;
+    resetRecordingView();
+  }
+  showWorkspace("editor");
+});
+updateResume();
 const prepareImport = document.querySelector("#prepare-import");
 prepareImport.addEventListener("click", () => {
   showWorkspace("editor");
@@ -375,6 +420,9 @@ window.stillwater.readCalendar().then((data) => {
 }).catch((error) => { agendaStatus.textContent = error.message; });
 new MutationObserver(() => {
   const capturing = document.querySelector("#capture-start").disabled;
+  if (workspaceView === "home") updateResume();
+  document.querySelector("#journal-create").textContent = capturing ? "Return to recording" : "+ New note";
+  newNoteButton.textContent = capturing ? "Return to recording" : "New note";
   recordingBar.hidden = workspaceView !== "editor" && !capturing;
   prepareImport.disabled = capturing;
   button.disabled = capturing;
@@ -416,7 +464,7 @@ async function fileWrittenNote() {
     if (!meeting) return false;
     clearSavedDraft(fields, calendarId, calendarStart);
     await findMeetings("", false);
-    return `Saved ${meeting.metadata.title}.`;
+    return `Saved ${meeting.metadata.title}.` + unfiledNote(meeting);
   } catch (error) {
     status.textContent = error.message;
     return false;
@@ -1247,6 +1295,7 @@ recover.addEventListener("click", async () => {
     status.textContent = !result ? "Recovery cancelled." : result.partialTranscript
       ? "Recording recovered. Live transcription had stopped early, so the transcript is incomplete."
       : "Recording recovered and saved.";
+    if (result) status.textContent += unfiledNote(result);
     if (result?.temporaryAudioRemains) status.textContent += ". Stillwater could not remove the temporary audio.";
   } catch (error) {
     recoveryStep = "";
@@ -1259,6 +1308,11 @@ recover.addEventListener("click", async () => {
   }
 });
 
+form.addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.isComposing || event.target.tagName !== "INPUT") return;
+  event.preventDefault();
+  notesEditor.focus();
+});
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   button.disabled = true;
@@ -1275,7 +1329,7 @@ form.addEventListener("submit", async (event) => {
     transcript.textContent = result.segments.map((segment) => segment.text).join("\n");
     clearSavedDraft(fields, calendarId, calendarStart);
     await findMeetings("", false);
-    status.textContent = "Recording imported and saved.";
+    status.textContent = "Recording imported and saved." + unfiledNote(result);
   } catch (error) {
     status.textContent = error.message;
   } finally {

@@ -503,13 +503,10 @@ main:has(#journal-mast:not([hidden])) #new-note { display: none; }
 #recording-bar .sound-settings { float: none; margin: 3px 0 12px; }
 #recording-bar:has(#live-panel:not([hidden])) .recording-actions { border-top: 1px solid var(--line); padding: 5px 8px; }
 #recording-bar #capture-stop { margin-left: auto; }
-#recording-bar:has(#live-panel[hidden]) #capture-stop { display: none; }
-#recording-bar:has(#live-panel[hidden]) #capture-pause { font-size: 0; color: var(--focus); }
-#recording-bar:has(#live-panel[hidden]) #capture-pause::before { content: "Ⅱ"; font-size: 15px; }
-#recording-bar:has([data-state="paused"]):has(#live-panel[hidden]) #capture-pause::before { content: "▶"; }
+#recording-bar { max-height: 75vh; overflow: auto; }
+#meeting-notes { padding-bottom: 165px; }
 #recording-state, #capture-status { font-size: .87rem; padding-inline: 8px; margin: 0; }
-#recording-bar:has(#live-panel[hidden]) #recording-state,
-#recording-bar:has(#live-panel[hidden]):has([data-state="recording"],[data-state="paused"]) #capture-status { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+#recording-bar:has(#live-panel[hidden]) #recording-state[data-state="idle"] { display: none; }
 #capture-status:not(:empty), #capture-backlog, #capture-quota { max-width: min(510px,82vw); overflow-wrap: anywhere; }
 @media(max-width:820px){
   .local-workspace { display:none; } #speech-settings { margin-left:auto; }

@@ -214,6 +214,31 @@ export function parseMeetingContexts(value: unknown) {
   return contexts;
 }
 
+// For saving a meeting from the editor: text in the Contexts box that is not a
+// context must never stop the save. "project Launch" is read as "project: Launch";
+// any other line is left out of the filing and kept at the end of the notes.
+export function fileableContexts(value: unknown, notes: string) {
+  const kept: string[] = [];
+  const skipped: string[] = [];
+  for (const line of typeof value === "string" ? value.split(/\r?\n/) : []) {
+    const text = line.trim();
+    if (!text) continue;
+    const context = text.replace(/^(project|area|topic|person|organization)\s+(?!:)/i, "$1: ");
+    try {
+      parseMeetingContexts(context);
+      if (kept.join("\n").length + context.length < 2000) kept.push(context);
+      else skipped.push(text);
+    } catch {
+      skipped.push(text);
+    }
+  }
+  const unfiled = skipped.map((line) => `Not filed as a context: ${line}`).join("\n");
+  return {
+    filing: kept.join("\n"), skipped,
+    notes: unfiled ? (notes.trim() ? notes.replace(/\s+$/, "") + "\n\n" : "") + unfiled + "\n" : notes,
+  };
+}
+
 export async function renameMeeting(vault: string, bundle: string, value: unknown) {
   if (typeof value !== "string" || !value.trim() || value.trim().length > 200 || /[\r\n]/.test(value)) {
     throw new Error("Enter a meeting title of 1 to 200 characters on one line.");

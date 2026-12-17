@@ -57,4 +57,6 @@ git push origin v0.2.0
 
 The **Release** workflow checks that the tag matches the `package.json` version and points at a commit on `main`, builds the installer, and publishes `Stillwater-Setup-x64.exe`, `Stillwater-CUDA-x64.zip`, and their SHA-256 checksums as a GitHub release. A tag with a suffix, such as `v0.2.0-rc.1`, is published as a prerelease. To try the build without publishing, run the workflow manually from the Actions tab; the files are kept as an artifact for three days.
 
-Keep the generated setup executable and CUDA companion ZIP together for installation. Model weights, runtime binaries, installers, meeting vaults, and test-run artifacts are managed separately from the source repository.
+For a stable release, choose **Check for updates…** in the tray and select the new `Stillwater-Release.json`. Exit Stillwater from the tray before running Setup. Keep the setup executable and CUDA companion ZIP together and install over the existing folder. Repeat the manifest check after installation to verify the running version is up to date.
+
+Model weights, runtime binaries, installers, meeting vaults, and test-run artifacts are managed separately from the source repository.

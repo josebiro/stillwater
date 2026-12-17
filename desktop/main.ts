@@ -10,7 +10,7 @@ import { downloadMultilingualModel, readModelSetting, requireLocalSpeechModel, w
 import { captureSpool, inspectCaptureStorage, readCaptureTranscript, validateCaptureDirectory } from "./capture-spool.ts";
 import { checkRecovery } from "./check-recovery.ts";
 import { moonshineModelPath, requireMoonshineModel, startRecognition } from "./live-recognition.ts";
-import { archiveMeeting, createMeeting, flagTranscript, openMeeting, parseMeetingContexts, renameMeeting, resolveFilingSuggestion, saveMeetingContexts, saveTranscriptRevision } from "./vault.ts";
+import { archiveMeeting, createMeeting, fileableContexts, flagTranscript, openMeeting, renameMeeting, resolveFilingSuggestion, saveMeetingContexts, saveTranscriptRevision } from "./vault.ts";
 import { enhanceMeetingOutline, listEnhancements, lmStudioEndpoint } from "./enhance.ts";
 import { askMeeting, askVault } from "./meeting-qa.ts";
 import { parseCalendar } from "./calendar.ts";
@@ -118,7 +118,8 @@ if (process.argv.includes("--check-recovery")) {
     minWidth: 640,
     minHeight: 520,
     webPreferences: {
-      backgroundThrottling: !checkCaptureLoopback,
+      // Keep recording and draining both input streams when hidden in the tray.
+      backgroundThrottling: false,
       preload: join(root, "desktop/preload.cjs"),
       partition: checkCapture || checkVaultUI || checkTray ? `stillwater-check-${randomUUID()}` : undefined,
     },
@@ -399,16 +400,25 @@ if (process.argv.includes("--check-recovery")) {
       const vault = await chooseVault();
       if (!vault) return null;
       // An incomplete transcript keeps its audio, so the meeting can be refined later.
-      const bundle = await createMeeting(vault, title.trim() || "Untitled meeting", notes, segments,
-        keepRecording === true || partialTranscript ? tracks : [], participantNames(participants), review === true,
-        linkedEvent(calendarId, calendarStart), filing);
-      const meeting = { bundle, partialTranscript, ...await openMeeting(vault, bundle) };
+      // Nothing typed in the meeting details may stop a finished recording from being saved.
+      const details = fileableContexts(filing, notes);
+      const names = participantNames(typeof participants === "string" ? participants.slice(0, 1000) : "");
+      const bundle = await createMeeting(vault, title.trim() || "Untitled meeting", details.notes, segments,
+        keepRecording === true || partialTranscript ? tracks : [], names, review === true,
+        linkedEvent(calendarId, calendarStart), details.filing);
+      const meeting = { bundle, partialTranscript, unfiled: details.skipped, ...await openMeeting(vault, bundle) };
       if (checkCapture) {
         if (meeting.metadata.calendarEvent?.id !== "capture-fixture") throw new Error("Calendar link was not saved");
         if (!meeting.metadata.contexts.some((context) => context.name === "Capture fixture")) {
           throw new Error("Recording filing context was not saved");
         }
         if (!meeting.flagged) throw new Error("Recording review flag was not saved");
+        if (!meeting.metadata.contexts.some((context) => context.name === "Spaced fixture") ||
+            details.skipped.join() !== "Not a context at all" ||
+            !meeting.notes.includes("Not filed as a context: Not a context at all")) {
+          throw new Error("Free text in the Contexts box was not kept with the saved recording");
+        }
+        console.log("Free text in the Contexts box did not stop the save.");
         const savedLines = (await readCaptureTranscript(current.directory)).segments.length;
         if (liveSegments && savedLines !== liveSegments.length) {
           throw new Error(`Capture folder held ${savedLines} of ${liveSegments.length} live transcript lines`);
@@ -482,8 +492,7 @@ if (process.argv.includes("--check-recovery")) {
         typeof notes !== "string" || notes.length > 1000000) throw new Error("Invalid meeting details");
     const recoveryLanguage = speechLanguage(language);
     const recoveryParticipants = participantNames(participants);
-    // Reject bad meeting details now, not after minutes of transcription.
-    parseMeetingContexts(filing);
+    const details = fileableContexts(filing, notes);
     const progress = (text: string) => {
       if (!window.isDestroyed()) window.webContents.send("capture:progress", text);
     };
@@ -507,9 +516,10 @@ if (process.argv.includes("--check-recovery")) {
       const vault = await chooseVault();
       if (!vault) return null;
       const meeting = await recoverCapturedMeeting(root, vault, spoolRoot, directory, {
-        title, notes, language: recoveryLanguage, participants: recoveryParticipants,
-        calendarEvent: linkedEvent(calendarId, calendarStart), filing,
+        title, notes: details.notes, language: recoveryLanguage, participants: recoveryParticipants,
+        calendarEvent: linkedEvent(calendarId, calendarStart), filing: details.filing,
       }, progress);
+      meeting.unfiled = details.skipped;
       try {
         const completedCapture = await validateCaptureDirectory(spoolRoot, directory);
         await rm(completedCapture, { recursive: true, force: true });
@@ -795,9 +805,10 @@ if (process.argv.includes("--check-recovery")) {
     try {
       const vault = await chooseVault();
       if (!vault) return null;
-      const bundle = await createMeeting(vault, title.trim() || "Untitled note", notes, [], [],
-        participantNames(participants), false, linkedEvent(calendarId, calendarStart), filing);
-      return await loadMeeting(vault, bundle);
+      const details = fileableContexts(filing, notes);
+      const bundle = await createMeeting(vault, title.trim() || "Untitled note", details.notes, [], [],
+        participantNames(participants), false, linkedEvent(calendarId, calendarStart), details.filing);
+      return { ...await loadMeeting(vault, bundle), unfiled: details.skipped };
     } finally {
       active = false;
     }
@@ -817,8 +828,10 @@ if (process.argv.includes("--check-recovery")) {
       if (audio.canceled) return null;
       const vault = await chooseVault();
       if (!vault) return null;
-      return await importMeeting(root, vault, audio.filePaths[0], title.trim(), notes, speechLanguage(language),
-        participantNames(participants), linkedEvent(calendarId, calendarStart), filing);
+      const details = fileableContexts(filing, notes);
+      const meeting = await importMeeting(root, vault, audio.filePaths[0], title.trim(), details.notes, speechLanguage(language),
+        participantNames(participants), linkedEvent(calendarId, calendarStart), details.filing);
+      return { ...meeting, unfiled: details.skipped };
     } finally {
       active = false;
     }
@@ -832,15 +845,18 @@ if (process.argv.includes("--check-recovery")) {
   await window.loadFile(join(root, "desktop/index.html"));
   const tray = (!checkCapture || checkCaptureExit) && !checkVaultUI && process.platform === "win32"
     ? installTray(window, async () => {
+        // A finish already in progress owns the spool until the vault write completes.
+        for (let i = 0; active && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 100));
         if (active || !spool) return !active;
         window.show();
         window.focus();
         const stopped = await window.webContents.executeJavaScript(`
           (async () => {
             const stop = document.querySelector("#capture-stop");
-            if (stop.disabled) return false;
-            stop.click();
+            if (!stop.disabled) stop.click();
+            const deadline = Date.now() + 120000;
             while (document.querySelector("#capture-start").disabled) {
+              if (Date.now() > deadline) return false;
               await new Promise((resolve) => setTimeout(resolve, 100));
             }
             return ${checkCaptureExit} ? /Recording saved\./i.test(
@@ -1190,7 +1206,13 @@ if (process.argv.includes("--check-recovery")) {
           if (!suggestion.textContent.includes("Add to Atlas")) throw new Error("Expected an Atlas suggestion");
           suggestion.querySelector("button").click();
           await waitStatus("Filed in Atlas.");
+          document.querySelector("#transcript").textContent = "Old transcript";
           document.querySelector("#new-note").click();
+          if (editor.elements.notes.value || document.querySelector("#transcript").textContent ||
+              editor.elements.notes.disabled || editor.elements.notes.readOnly) throw new Error("New note is not blank and editable");
+          await new Promise(resolve => setTimeout(resolve, 50));
+          document.querySelector("#go-home").click();
+          document.querySelector("#resume-note").click();
           if (editor.elements.notes.value !== "Draft survives navigation") throw new Error("Navigation lost draft text");
           editor.elements.notes.dispatchEvent(new Event("input", { bubbles: true }));
           const enhanced = document.querySelector("#enhanced-editor");
@@ -1504,6 +1526,8 @@ if (process.argv.includes("--check-recovery")) {
           if (document.querySelector("form").elements.filing.value !== "project: Capture fixture") {
             throw new Error("Linked note did not inherit event filing");
           }
+          // Free text in the Contexts box must not stop the recording from being saved.
+          document.querySelector("form").elements.filing.value += "\\nproject Spaced fixture\\nNot a context at all";
           let loopbackSpeech;
           if (${checkCaptureWorker || checkCaptureSpeech}) {
             const audio = new AudioContext();
@@ -1557,7 +1581,7 @@ if (process.argv.includes("--check-recovery")) {
             await audio.close();
             return "Incomplete Moonshine model restored recording controls and released both inputs.";
           }
-          document.querySelector("#new-note").click();
+          document.querySelector("#capture-start").click();
           const captureGeneration = generation;
           document.querySelector("#new-note").click();
           if (generation !== captureGeneration) throw new Error("New note started a second capture");
@@ -1579,7 +1603,7 @@ if (process.argv.includes("--check-recovery")) {
           document.querySelector("#go-home").click();
           document.querySelector("#agenda-events button").click();
           if (editor.hidden || state.dataset.state !== "recording" ||
-              editor.elements.filing.value !== "project: Capture fixture") {
+              !editor.elements.filing.value.startsWith("project: Capture fixture")) {
             throw new Error("Agenda navigation disturbed the active capture draft");
           }
           document.dispatchEvent(new KeyboardEvent("keydown", {

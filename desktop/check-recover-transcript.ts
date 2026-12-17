@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, readdir, rm, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { captureSpool, readCaptureTranscript } from "./capture-spool.ts";
 import { finishedCaptureSegments, recoverCapturedMeeting, setRecognitionModel } from "./import-meeting.ts";
+import { createMeeting, fileableContexts, openMeeting } from "./vault.ts";
 
 const root = process.cwd();
 const work = await mkdtemp(join(root, ".vault-check-"));
@@ -33,6 +34,23 @@ const audio = (bundle: string) => stat(join(bundle, "audio")).then(() => true, (
 
 try {
   setRecognitionModel(join(work, "no-whisper-model"));
+
+  // Free text in the Contexts box never stops a save: a missing colon is repaired,
+  // and a line that is not a context moves to the end of the notes.
+  const loose = fileableContexts("project Revelara\nTalking about the agreement\n\ntopic: Pricing", "Typed notes.");
+  assert.equal(loose.filing, "project: Revelara\ntopic: Pricing");
+  assert.deepEqual(loose.skipped, ["Talking about the agreement"]);
+  assert.equal(loose.notes, "Typed notes.\n\nNot filed as a context: Talking about the agreement\n");
+  assert.deepEqual(fileableContexts("project: Launch", "Typed notes."),
+    { filing: "project: Launch", skipped: [], notes: "Typed notes." });
+  assert.equal(fileableContexts(undefined, "").filing, "");
+  assert.equal(fileableContexts("person: " + "x".repeat(101), "").notes.startsWith("Not filed as a context: person"), true);
+  const looseVault = join(work, "loose-vault");
+  await mkdir(looseVault);
+  const filed = await openMeeting(looseVault, await createMeeting(looseVault, "Loose filing", loose.notes,
+    [line("microphone", 100, "First line.")], [], [], false, undefined, loose.filing));
+  assert.deepEqual(filed.metadata.contexts.map((context) => context.name), ["Revelara", "Pricing"]);
+  assert.match(filed.notes, /Not filed as a context: Talking about the agreement/);
 
   // A whole live transcript is saved without Whisper, and progress is reported.
   let capture = await interruptedCapture();

@@ -73,8 +73,11 @@ export function installTray(window: BrowserWindow, prepareExit: () => Promise<bo
       }
       window.webContents.session.flushStorageData();
       quitting = true;
-      if (restart) app.relaunch();
-      app.quit();
+      if (restart) {
+        app.relaunch();
+        app.releaseSingleInstanceLock();
+        app.exit(0);
+      } else app.quit();
     } catch (error) {
       quitting = false;
       show();

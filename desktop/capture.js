@@ -196,10 +196,15 @@ async function refreshMicrophones() {
   if ([...microphone.options].some((option) => option.value === selected)) microphone.value = selected;
 }
 
+function unfiledNote(result) {
+  return result.unfiled?.length
+    ? " Some Contexts lines were not contexts (use the form project: Launch), so they were added to the end of the notes instead."
+    : "";
+}
 function savedOutcome(result) {
-  return result.partialTranscript
+  return (result.partialTranscript
     ? "Recording saved. Live transcription stopped early, so the transcript is incomplete. The audio was kept with the meeting: choose a Whisper model in Settings, then use Refine from saved audio."
-    : "Recording saved.";
+    : "Recording saved.") + unfiledNote(result);
 }
 
 function finishCapture(message) {
@@ -213,13 +218,15 @@ function finishCapture(message) {
   captureNode?.port.close();
   captureNode = undefined;
   generation++;
-  if (spoolOpen) {
+  const interrupted = spoolOpen;
+  if (interrupted) {
     spoolOpen = false;
     // The recording stopped without Finish recording. Save it anyway, with the
     // notes as they are now, so what was captured is never left behind.
     const fields = new FormData(form);
     const { calendarId, calendarStart } = form.dataset;
-    const review = liveReview.textContent.trim() === "Flagged for review";
+    setRecordingState("saving", "Saving interrupted recording");
+    const review = liveReviewLabel.textContent === "Flagged for review";
     const report = (outcome) => {
       const text = `${message} ${outcome}`.trim();
       captureStatus.textContent = text;
@@ -236,6 +243,9 @@ function finishCapture(message) {
     }).catch((error) => {
       console.error("Could not save the interrupted recording", error);
       report(error.message.replace(/^Error invoking remote method 'capture:end': Error: /, ""));
+    }).finally(() => {
+      setRecordingState("idle", "Ready to record");
+      startCapture.disabled = microphone.disabled = false;
     });
   }
   for (const stream of streams) for (const track of stream.getTracks()) track.stop();
@@ -246,7 +256,7 @@ function finishCapture(message) {
     meter.value = 0;
     delete meter.dataset.capturedSamples;
   }
-  startCapture.disabled = microphone.disabled = false;
+  if (!interrupted) startCapture.disabled = microphone.disabled = false;
   pauseCapture.disabled = stopCapture.disabled = true;
   pauseCapture.textContent = "Pause recording";
   captureStatus.textContent = message;
@@ -255,6 +265,18 @@ function finishCapture(message) {
   }
 }
 
+function resetRecordingView() {
+  showTranscript(false);
+  transcriptSearch.value = "";
+  transcriptMatches.textContent = "";
+  liveTranscript.textContent = "";
+  clearPreview();
+  followOnOpen = true;
+  updateTranscriptMatches();
+  captureStatus.textContent = "";
+  delete captureStatus.dataset.savedSamples;
+  showElapsed(0);
+}
 startCapture.addEventListener("click", async () => {
   captureInterruption = "";
   showElapsed(0);
@@ -272,7 +294,11 @@ startCapture.addEventListener("click", async () => {
   try {
     await captureRelease;
     if (attempt !== generation) return;
-    const display = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
+    const display = await navigator.mediaDevices.getDisplayMedia({
+      video: true, systemAudio: "include",
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+        suppressLocalAudioPlayback: false, restrictOwnAudio: false },
+    });
     clearTimeout(deviceDeadline);
     if (attempt !== generation) {
       for (const track of display.getTracks()) track.stop();
@@ -345,11 +371,11 @@ startCapture.addEventListener("click", async () => {
           captureStatus.textContent = "Finishing transcription…";
           const fields = new FormData(form);
           const { calendarId, calendarStart } = form.dataset;
+          spoolOpen = false; // main owns finalization, including recovery on failure
           const result = await window.stillwater.endCapture(true, fields.get("title"), fields.get("notes"),
             keepCaptureAudio.checked, fields.get("participants"),
-            liveReview.textContent === "Flagged for review",
+            liveReviewLabel.textContent === "Flagged for review",
             calendarId, calendarStart, fields.get("filing"), draftModel.value, draftProvider.value);
-          spoolOpen = false;
           if (attempt !== generation) return;
           if (result) {
             clearSavedDraft(fields, calendarId, calendarStart);
@@ -368,7 +394,7 @@ startCapture.addEventListener("click", async () => {
           }
           if (result) void findMeetings("", false, false);
         } catch (error) {
-          if (attempt === generation) finishCapture(error.message);
+          if (attempt === generation) finishCapture(error.message.replace(/^Error invoking remote method 'capture:end': Error: /, ""));
         }
         return;
       }
